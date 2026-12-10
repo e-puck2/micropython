@@ -33,11 +33,13 @@
 #include "driver/gpio.h"
 #include "driver/adc.h"
 #include "esp_heap_caps.h"
+#include "esp_bt.h"
 
 #include "py/nlr.h"
 #include "py/obj.h"
 #include "py/runtime.h"
 #include "py/mphal.h"
+#include "py/mperrno.h"
 #include "shared/timeutils/timeutils.h"
 #include "modmachine.h"
 #include "modepuck2.h"
@@ -45,13 +47,53 @@
 #include "../../../../../main/uart_e-puck2.h"
 #include "../../../../../main/button_e-puck2.h"
 #include "../../../../../main/spi_e-puck2.h"
+#include "../../../../../main/main_e-puck2.h"
 #include "py/mpthread.h"
 #include "epuck2_image.h"
+
+// ---------------------------------------------------------------------------------------------------------------
+// Control of the robot shared with the background communication of epuck2_comm (BLE and WiFi servers, running in
+// their own threads). The first function acting on the robot called by a user program (REPL, main.py, scripts run
+// by Thonny or mpremote, also from their own threads) takes the control: the servers see it with _control(),
+// disconnect the client, deactivate BLE or WiFi and stop; the function waits for them (at most 3 s) before acting on
+// the robot. The threads of the servers are registered (_comm_thread) and never take the control, as the NimBLE
+// task that runs the Python BLE callbacks.
+static volatile bool control_taken = false;
+static volatile int comm_running = 0; // Background servers running (set by epuck2_comm).
+#define COMM_THREADS_MAX 4
+static TaskHandle_t comm_threads[COMM_THREADS_MAX];
+
+static bool is_comm_thread(TaskHandle_t t) {
+    for (int i = 0; i < COMM_THREADS_MAX; i++) {
+        if (comm_threads[i] == t) {
+            return true;
+        }
+    }
+    return strcmp(pcTaskGetName(t), "nimble_host") == 0;
+}
+
+static void take_control(void) {
+    if (control_taken || is_comm_thread(xTaskGetCurrentTaskHandle())) {
+        return;
+    }
+    // Recorded also when no server is running: servers started later in background (power on) don't start then.
+    control_taken = true;
+    mp_uint_t t0 = mp_hal_ticks_ms();
+    while (comm_running > 0 && mp_hal_ticks_ms() - t0 < 3000) {
+        MP_THREAD_GIL_EXIT();
+        vTaskDelay(pdMS_TO_TICKS(10));
+        MP_THREAD_GIL_ENTER();
+    }
+}
 
 /// \module epuck2
 /// The `epuck2` module gives access to the sensors and actuators of the e-puck2 robot from the MicroPython firmware of the ESP32 radio module. The ESP32 exchanges data with the main microcontroller (STM32F407) through UART, using the advanced sercom protocol, and receives the camera images through SPI.
 ///
 /// The functions need the robot selector in position 3 or 15, where the main microcontroller runs the advanced sercom protocol. The camera images are streamed continuously through SPI only in position 15 (faster); in position 3 every image is requested through UART.
+///
+/// At power on the firmware starts in background the radio communication chosen by the selector (3: BLE, 15: WiFi, module `epuck2_comm`). The first function acting on the robot called by a program (REPL, `main.py`, script run by Thonny or mpremote, also from its own threads) takes the control of the robot: the background servers disconnect their client (e.g. the web monitor), deactivate BLE or WiFi and stop until the next reset. Nothing has to be stopped by hand.
+///
+/// Programs that use BLE or WiFi for their own purposes (modules `bluetooth`, `aioble`, `network`) need `import epuck2_comm; epuck2_comm.disable()` in `boot.py` (see `mp_examples/boot_advanced.py`): the background servers then never start, the whole radio and the whole RAM are free.
 ///
 /// The same API is available on e-puck2.0/2.1 (4 MB flash, no PSRAM) and on e-puck2.2 (8 MB flash and 2 MB PSRAM, so more RAM for the user programs).
 /// \example A first program: print the API version and the proximity sensors, then turn on the front LED for one second
@@ -76,13 +118,17 @@
 /// The values are the last ones received from the main microcontroller, which sends all the sensors continuously.
 /// \section Bulk functions: set_all_actuators, get_all_sensors
 /// Set all the actuators or read all the sensors with a single call, in the same format as the advanced sercom / WiFi packets.
-/// \section Camera: camera_get_image, camera_get_format, camera_set_format, camera_get_stats, camera_reset_stats, CAM_IMAGE_SIZE
+/// \section Radio communication: get_robot_id, get_sensors_raw, set_actuators_raw, passthrough, passthrough_write, passthrough_read, uart_stats, ble_tx_power
+/// Low level functions used by the frozen module `epuck2_comm` (asercom over BLE and TCP, WiFi protocol, web monitor). They can also be used to write other communication protocols. `ble_tx_power()` sets the BLE transmit power for the programs that use the `bluetooth` module.
+///
+/// In passthrough mode the ESP32 stops its periodic exchange with the main microcontroller and the UART is used directly with `passthrough_write()` and `passthrough_read()`: the bytes are those of the advanced sercom protocol (selector 3 or 15). While the mode is active the sensors functions return the last values received, the actuators functions have no effect and the camera, microphone and magnetometer functions fail. When the mode is exited the motors are stopped and the LEDs and sound are turned off.
+/// \section Camera: camera_get_image, camera_get_format, camera_set_format, camera_lock, camera_unlock, camera_set_mode, camera_get_mode, camera_get_stats, camera_reset_stats, CAM_IMAGE_SIZE, CAM_MODE_FPS, CAM_MODE_FRESH
 /// The camera is connected to the main microcontroller. The image source depends on the selector position, read at the first camera call:
 /// - position 15: the main microcontroller streams 160x120 RGB565 images to the ESP32 through SPI, continuously. The ESP32 can crop, downscale and convert them to greyscale (`camera_set_format()`).
 /// - position 3: every image is requested to the main microcontroller through UART (115200 baud: a few images per second). The image is at most 4136 bytes.
 ///
 /// Images are stored row by row, from the top-left pixel. RGB565 images use 2 bytes per pixel, big endian (`RRRRRGGG GGGBBBBB`); greyscale images use 1 byte per pixel (0 black, 255 white).
-/// \section Image processing: image_get_color, image_find_blobs_color, image_find_blobs_grey, image_diff
+/// \section Image processing: image_get_color, image_find_blobs_color, image_find_blobs_grey, image_diff, image_to_grey
 /// Simple vision functions, implemented in C, working on the images returned by `camera_get_image()` (any buffer with the same layout can be used).
 ///
 /// Common parameters:
@@ -135,6 +181,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(get_api_version_obj, get_api_version);
 ///     epuck2.set_rgb(0, 0, 0, 50)
 /// \endexample
 mp_obj_t epuck2_set_rgb(size_t n_args, const mp_obj_t *args) {
+    take_control();
     int l = mp_obj_get_int(args[0]);
     int red = mp_obj_get_int(args[1]);
     int green = mp_obj_get_int(args[2]);
@@ -174,6 +221,7 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_set_rgb_obj, 4, 4, epuck2_set_
 ///                        0, 0, 0)     # LED8
 /// \endexample
 mp_obj_t epuck2_set_all_rgb(size_t n_args, const mp_obj_t *args) {
+    take_control();
     uint8_t rgb_values[12];
     rgb_values[0] = (uint8_t)mp_obj_get_int(args[0]);
     rgb_values[1] = (uint8_t)mp_obj_get_int(args[1]);
@@ -207,6 +255,7 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_set_all_rgb_obj, 12, 12, epuck
 ///     epuck2.set_motors_speed(0, 0)        # Stop.
 /// \endexample
 mp_obj_t epuck2_set_motors_speed(mp_obj_t left, mp_obj_t right) {
+    take_control();
     int l = mp_obj_get_int(left);
     int r = mp_obj_get_int(right);
     uart_set_motors_speed(l, r);
@@ -232,6 +281,7 @@ static MP_DEFINE_CONST_FUN_OBJ_2(epuck2_set_motors_speed_obj, epuck2_set_motors_
 ///     epuck2.set_leds(0)
 /// \endexample
 mp_obj_t epuck2_set_leds(mp_obj_t value) {
+    take_control();
     uint8_t val = mp_obj_get_int(value);
     uart_set_leds(val);
     return mp_const_none;
@@ -257,6 +307,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_set_leds_obj, epuck2_set_leds);
 ///     epuck2.play_sound(0x20)
 /// \endexample
 mp_obj_t epuck2_play_sound(mp_obj_t value) {
+    take_control();
     uint8_t val = mp_obj_get_int(value);
     uart_set_sound(val);
     return mp_const_none;
@@ -278,6 +329,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_play_sound_obj, epuck2_play_sound);
 ///                              0)
 /// \endexample
 mp_obj_t epuck2_set_all_actuators(size_t n_args, const mp_obj_t *args) {
+    take_control();
     uint8_t values[19];
     int16_t temp = 0;
     values[0] = (uint8_t)mp_obj_get_int(args[0]);
@@ -316,6 +368,7 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_set_all_actuators_obj, 17, 17,
 ///         epuck2.set_motors_speed(0, 0)
 /// \endexample
 mp_obj_t epuck2_get_proximity(void) {
+    take_control();
     mp_obj_list_t *data = MP_OBJ_TO_PTR(mp_obj_new_list(8, NULL));
     uint8_t prox_temp[16];
     uart_get_proximity(prox_temp);
@@ -358,6 +411,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_button_pressed_obj, epuck2_button_presse
 ///     print("loudest:", names[vol.index(max(vol))])
 /// \endexample
 mp_obj_t epuck2_get_mic(void) {
+    take_control();
     mp_obj_list_t *data = MP_OBJ_TO_PTR(mp_obj_new_list(4, NULL));
     uint8_t temp[8];
     uart_get_mic(temp);
@@ -377,6 +431,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_mic_obj, epuck2_get_mic);
 ///     print(epuck2.get_distance(), "mm")
 /// \endexample
 mp_obj_t epuck2_get_distance(void) {
+    take_control();
     uint8_t temp[2];
     uart_get_distance(temp);    
     uint16_t dist = temp[0] + (((uint16_t)temp[1])<<8);
@@ -396,6 +451,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_distance_obj, epuck2_get_distance);
 ///     print("micro SD available:", epuck2.sd_available())
 /// \endexample
 mp_obj_t epuck2_sd_available(void) {
+    take_control();
     uint8_t temp;
     uart_get_sd_state(&temp);
     return mp_obj_new_bool(temp);
@@ -411,6 +467,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_sd_available_obj, epuck2_sd_available);
 ///     print(x, y, z)
 /// \endexample
 mp_obj_t epuck2_get_acc_raw(void) {
+    take_control();
     mp_obj_list_t *data = MP_OBJ_TO_PTR(mp_obj_new_list(3, NULL));
     uint8_t temp[6];
     uart_get_acc_raw(temp);
@@ -429,6 +486,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_acc_raw_obj, epuck2_get_acc_raw);
 ///     print("battery:", epuck2.get_battery())
 /// \endexample
 mp_obj_t epuck2_get_battery(void) {
+    take_control();
     uint8_t temp[2];
     uart_get_battery(temp);
     return mp_obj_new_int(temp[0] + (((uint16_t)temp[1])<<8));
@@ -443,6 +501,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_battery_obj, epuck2_get_battery);
 ///     print(epuck2.get_gyro_raw()[2])
 /// \endexample
 mp_obj_t epuck2_get_gyro_raw(void) {
+    take_control();
     mp_obj_list_t *data = MP_OBJ_TO_PTR(mp_obj_new_list(3, NULL));
     uint8_t temp[6];
     uart_get_gyro_raw(temp);
@@ -461,6 +520,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_gyro_raw_obj, epuck2_get_gyro_raw);
 ///     print(epuck2.get_tv_remote())
 /// \endexample
 mp_obj_t epuck2_get_tv_remote(void) {
+    take_control();
     uint8_t temp;
     uart_get_tv_remote(&temp);
     return mp_obj_new_int(temp);
@@ -486,6 +546,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_tv_remote_obj, epuck2_get_tv_remote)
 ///     print(epuck2.get_all_sensors()[9:12])
 /// \endexample
 static mp_obj_t epuck2_set_magnetometer(mp_obj_t enable) {
+    take_control();
     bool on = mp_obj_is_true(enable);
     int8_t ret;
     MP_THREAD_GIL_EXIT();
@@ -504,6 +565,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_set_magnetometer_obj, epuck2_set_magneto
 ///         print("camera images through SPI")
 /// \endexample
 mp_obj_t epuck2_get_selector(void) {
+    take_control();
     uint8_t temp;
     uart_get_selector(&temp);
     return mp_obj_new_int(temp);
@@ -540,6 +602,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_selector_obj, epuck2_get_selector);
 ///     print("selector:", s[41])
 /// \endexample
 mp_obj_t epuck2_get_all_sensors(void) {
+    take_control();
     mp_obj_list_t *data = MP_OBJ_TO_PTR(mp_obj_new_list(49, NULL));
     uint8_t values[103];
     float tempf = 0;
@@ -617,6 +680,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_all_sensors_obj, epuck2_get_all_sens
 ///     epuck2.play_freq(0)
 /// \endexample
 mp_obj_t epuck2_play_freq(mp_obj_t value) {
+    take_control();
     uint16_t val = mp_obj_get_int(value);
     if((val < 100) && (val != 0)) // 0 to stop sound
     {
@@ -644,6 +708,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_play_freq_obj, epuck2_play_freq);
 ///         print(max(front), min(front))
 /// \endexample
 mp_obj_t epuck2_get_mic_data(mp_obj_t buffer_obj) {
+    take_control();
     // Get a pointer to the internal memory of the MicroPython bytearray
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(buffer_obj, &bufinfo, MP_BUFFER_WRITE);
@@ -767,6 +832,7 @@ static mp_obj_t camera_get_image_uart(mp_buffer_info_t *bufinfo) {
 ///         print(img[i:i + bpp])
 /// \endexample
 static mp_obj_t epuck2_camera_get_image(size_t n_args, const mp_obj_t *args) {
+    take_control();
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(args[0], &bufinfo, MP_BUFFER_WRITE);
     mp_int_t timeout_ms = (n_args > 1) ? mp_obj_get_int(args[1]) : 1000;
@@ -788,6 +854,7 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_camera_get_image_obj, 1, 2, ep
 ///     print(epuck2.camera_get_format())  # (160, 120, 2) with selector 15.
 /// \endexample
 static mp_obj_t epuck2_camera_get_format(void) {
+    take_control();
     camera_source();
     if (cam_bpp == 0) {
         return mp_const_none;
@@ -830,6 +897,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_camera_get_format_obj, epuck2_camera_get
 ///     epuck2.camera_set_format(64, 64, 1, 4)
 /// \endexample
 static mp_obj_t epuck2_camera_set_format(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    take_control();
     enum { ARG_width, ARG_height, ARG_bytes_per_pixel, ARG_zoom, ARG_x1, ARG_y1 };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_width, MP_ARG_REQUIRED | MP_ARG_INT, {.u_int = 0} },
@@ -1156,11 +1224,13 @@ static mp_obj_t epuck2_image_find_blobs_grey(size_t n_args, const mp_obj_t *pos_
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(epuck2_image_find_blobs_grey_obj, 4, epuck2_image_find_blobs_grey);
 
-/// \function image_diff(img, prev, fmt, threshold=20, roi=None, min_pixels=10, max_blobs=8)
-/// Find the areas that changed between two images of the same format (motion detection): the pixels whose grey level (luminance for RGB565 images) differs by at least `threshold`. The robot must not move, otherwise the whole image changes.
+/// \function image_diff(img, prev, fmt, threshold=20, roi=None, min_pixels=10, max_blobs=8, prev_fmt=None)
+/// Find the areas that changed between two images (motion detection): the pixels whose grey level (luminance for RGB565 images) differs by at least `threshold`. The robot must not move, otherwise the whole image changes.
+/// Only the grey levels are compared, so the previous image can be kept in greyscale (`image_to_grey()`, half the memory of an RGB565 image) with the same result: e.g. the current image read directly with `camera_lock()` (160x120 RGB565) and the previous one in a 19200 bytes greyscale buffer.
 /// \param img current image.
-/// \param prev previous image, same format as `img`.
+/// \param prev previous image, same width and height as `img`.
 /// \param threshold minimum difference of grey level, between 1 and 255 (default 20).
+/// \param prev_fmt format of `prev` as `(width, height, bytes_per_pixel)`, default the same as `fmt`.
 /// See the "Image processing" section for `fmt`, `roi`, `min_pixels` and `max_blobs`.
 /// \return list of blobs `[(pixels, cx, cy, x_min, y_min, x_max, y_max), ...]`, biggest first, `[]` if none.
 /// \example Detect motion in front of the robot (selector 15)
@@ -1178,8 +1248,22 @@ static MP_DEFINE_CONST_FUN_OBJ_KW(epuck2_image_find_blobs_grey_obj, 4, epuck2_im
 ///             print("motion at", moving[0][1], moving[0][2])
 ///         img, prev = prev, img  # The current image becomes the previous one.
 /// \endexample
+/// \example Motion in the whole 160x120 image with the direct access: only a 19200 bytes greyscale buffer (selector 15)
+///     import epuck2
+///     FMT = (160, 120, 2)
+///     PREV_FMT = (160, 120, 1)
+///     prev = bytearray(160 * 120)
+///     with epuck2.camera_lock() as img:
+///         epuck2.image_to_grey(img, FMT, prev)
+///     while True:
+///         with epuck2.camera_lock() as img:
+///             moving = epuck2.image_diff(img, prev, FMT, min_pixels=50, max_blobs=1, prev_fmt=PREV_FMT)
+///             epuck2.image_to_grey(img, FMT, prev)  # The current image becomes the previous one.
+///         if moving:
+///             print("motion at", moving[0][1], moving[0][2])
+/// \endexample
 static mp_obj_t epuck2_image_diff(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_img, ARG_prev, ARG_fmt, ARG_threshold, ARG_roi, ARG_min_pixels, ARG_max_blobs };
+    enum { ARG_img, ARG_prev, ARG_fmt, ARG_threshold, ARG_roi, ARG_min_pixels, ARG_max_blobs, ARG_prev_fmt };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_img, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
         { MP_QSTR_prev, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
@@ -1188,6 +1272,7 @@ static mp_obj_t epuck2_image_diff(size_t n_args, const mp_obj_t *pos_args, mp_ma
         { MP_QSTR_roi, MP_ARG_OBJ, {.u_obj = mp_const_none} },
         { MP_QSTR_min_pixels, MP_ARG_INT, {.u_int = 10} },
         { MP_QSTR_max_blobs, MP_ARG_INT, {.u_int = 8} },
+        { MP_QSTR_prev_fmt, MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_obj = mp_const_none} },
     };
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -1198,11 +1283,559 @@ static mp_obj_t epuck2_image_diff(size_t n_args, const mp_obj_t *pos_args, mp_ma
         mp_raise_ValueError(MP_ERROR_TEXT("invalid arguments"));
     }
     sel.img = image_get_buffer(args[ARG_img].u_obj, &sel.fmt);
-    sel.prev = image_get_buffer(args[ARG_prev].u_obj, &sel.fmt);
+    sel.prev_fmt = sel.fmt;
+    if (args[ARG_prev_fmt].u_obj != mp_const_none) {
+        image_parse_fmt(args[ARG_prev_fmt].u_obj, &sel.prev_fmt);
+        if (sel.prev_fmt.width != sel.fmt.width || sel.prev_fmt.height != sel.fmt.height) {
+            mp_raise_ValueError(MP_ERROR_TEXT("prev must have the same width and height as img"));
+        }
+    }
+    sel.prev = image_get_buffer(args[ARG_prev].u_obj, &sel.prev_fmt);
     sel.diff_threshold = threshold;
     return image_blobs(&sel, args[ARG_roi].u_obj, args[ARG_min_pixels].u_int, args[ARG_max_blobs].u_int);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(epuck2_image_diff_obj, 3, epuck2_image_diff);
+
+/// \function image_to_grey(img, fmt, dst)
+/// Write the grey level (luminance, 0 black ... 255 white) of each pixel of `img` in `dst`, one byte per pixel: e.g. to keep the previous image for `image_diff()` in half the memory of an RGB565 image. `img` can be a frame of `camera_lock()`.
+/// \param img image (RGB565 or greyscale).
+/// \param fmt format of `img` as `(width, height, bytes_per_pixel)`.
+/// \param dst bytearray of at least width * height bytes.
+/// \example Greyscale copy of the whole 160x120 image (selector 15)
+///     import epuck2
+///     grey = bytearray(160 * 120)
+///     with epuck2.camera_lock() as img:
+///         epuck2.image_to_grey(img, (160, 120, 2), grey)
+/// \endexample
+static mp_obj_t epuck2_image_to_grey(mp_obj_t img_in, mp_obj_t fmt_in, mp_obj_t dst_in) {
+    img_fmt_t fmt;
+    image_parse_fmt(fmt_in, &fmt);
+    const uint8_t *img = image_get_buffer(img_in, &fmt);
+    mp_buffer_info_t dst;
+    mp_get_buffer_raise(dst_in, &dst, MP_BUFFER_WRITE);
+    if (dst.len < (size_t)fmt.width * fmt.height) {
+        mp_raise_ValueError(MP_ERROR_TEXT("buffer too small"));
+    }
+    img_to_grey(img, &fmt, (uint8_t *)dst.buf);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(epuck2_image_to_grey_obj, epuck2_image_to_grey);
+
+/******************************************************************************/
+// Radio communication helpers.
+
+/// \function get_robot_id()
+/// Get the id of the robot, the number written on its sticker. It is stored in the ESP32 and used in the BLE name and in the WiFi access point name (`e-puck2_xxxxx`).
+/// \return the robot id, 65535 if it was not programmed.
+/// \example Print the BLE name of the robot
+///     import epuck2
+///     print("e-puck2_%05d" % epuck2.get_robot_id())
+/// \endexample
+static mp_obj_t epuck2_get_robot_id(void) {
+    return mp_obj_new_int(robot_get_id());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_get_robot_id_obj, epuck2_get_robot_id);
+
+/// \function get_sensors_raw(buffer)
+/// Copy the last sensors packet received from the main microcontroller into `buffer`, without decoding it: 104 bytes in the format of the WiFi sensors packet (the values of `get_all_sensors()` in binary form, see the e-puck2 documentation). The function waits for a new packet (about 10 ms).
+/// \param buffer bytearray of at least 104 bytes.
+/// \example Read the selector position from the raw packet
+///     import epuck2
+///     buf = bytearray(104)
+///     epuck2.get_sensors_raw(buf)
+///     print("selector:", buf[89])
+/// \endexample
+static mp_obj_t epuck2_get_sensors_raw(mp_obj_t buf_in) {
+    take_control();
+    mp_buffer_info_t bufinfo;
+    mp_get_buffer_raise(buf_in, &bufinfo, MP_BUFFER_WRITE);
+    if (bufinfo.len < UART_RX_BUFF_SIZE) {
+        mp_raise_ValueError(MP_ERROR_TEXT("buffer too small"));
+    }
+    MP_THREAD_GIL_EXIT();
+    uart_get_sensors_packet((uint8_t *)bufinfo.buf);
+    MP_THREAD_GIL_ENTER();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_get_sensors_raw_obj, epuck2_get_sensors_raw);
+
+/// \function set_actuators_raw(buffer, offset=0, send=True)
+/// Set all the actuators from 19 bytes in binary form, starting at `buffer[offset]`: settings, left speed (2 bytes, little endian), right speed (2 bytes), LEDs, 12 RGB values, sound. It is the payload of the WiFi command packet after the request byte, and the parameters of `set_all_actuators()`.
+/// \param buffer bytes or bytearray.
+/// \param offset index of the first byte to use, default 0.
+/// \param send `True` (default) to send the values to the main microcontroller now (the function waits for the exchange, about 10 ms); `False` to send them with the next exchange, e.g. the one of the following `get_sensors_raw()`.
+/// \example Stop the motors and turn on the front LED
+///     import epuck2
+///     cmd = bytearray(19)
+///     cmd[5] = 0x20
+///     epuck2.set_actuators_raw(cmd)
+/// \endexample
+static mp_obj_t epuck2_set_actuators_raw(size_t n_args, const mp_obj_t *args) {
+    take_control();
+    mp_buffer_info_t bufinfo;
+    uint8_t values[19];
+    mp_get_buffer_raise(args[0], &bufinfo, MP_BUFFER_READ);
+    mp_int_t offset = (n_args > 1) ? mp_obj_get_int(args[1]) : 0;
+    if (offset < 0 || (size_t)offset + sizeof(values) > bufinfo.len) {
+        mp_raise_ValueError(MP_ERROR_TEXT("buffer too small"));
+    }
+    memcpy(values, (uint8_t *)bufinfo.buf + offset, sizeof(values));
+    if (n_args > 2 && !mp_obj_is_true(args[2])) {
+        uart_set_all_actuators_nowait(values);
+        return mp_const_none;
+    }
+    MP_THREAD_GIL_EXIT();
+    uart_set_all_actuators(values);
+    MP_THREAD_GIL_ENTER();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_set_actuators_raw_obj, 1, 3, epuck2_set_actuators_raw);
+
+// Zero copy access to the last SPI image (selector 15), used by the WiFi server: _camera_lock(last_id, timeout_ms)
+// waits for an image newer than last_id and returns (id, memoryview of the 160x120 RGB565 image) or None on timeout.
+// The image must be released with _camera_unlock() and the memoryview must not be used after it.
+static mp_obj_t epuck2_camera_lock(mp_obj_t last_in, mp_obj_t timeout_in) {
+    uint32_t last = mp_obj_get_int_truncated(last_in);
+    mp_int_t timeout_ms = mp_obj_get_int(timeout_in);
+    mp_uint_t start = mp_hal_ticks_ms();
+    for (;;) {
+        bool available;
+        MP_THREAD_GIL_EXIT();
+        available = spi_wait_image(last, pdMS_TO_TICKS(10));
+        MP_THREAD_GIL_ENTER();
+        if (available) {
+            uint32_t id = 0;
+            const uint8_t *p = spi_lock_image(&id);
+            if (p != NULL) {
+                mp_obj_t t[2] = { mp_obj_new_int_from_uint(id), mp_obj_new_memoryview('B', SPI_IMG_SIZE, (void *)p) };
+                return mp_obj_new_tuple(2, t);
+            }
+        }
+        if (timeout_ms >= 0 && (mp_hal_ticks_ms() - start) >= (mp_uint_t)timeout_ms) {
+            return mp_const_none;
+        }
+    }
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(epuck2_camera_lock_obj, epuck2_camera_lock);
+
+static mp_obj_t epuck2_camera_unlock(void) {
+    spi_unlock_image();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_camera_unlock_obj, epuck2_camera_unlock);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Direct (zero copy) access to the SPI camera image: camera_lock() returns a CameraFrame, an object with the buffer
+// protocol giving the image held in the ESP32 SPI buffer (no copy, no allocation of 38400 bytes). The frame is valid
+// until camera_unlock() (or the end of the `with` block); afterwards it can't be used anymore.
+
+typedef struct _camera_frame_obj_t {
+    mp_obj_base_t base;
+    uint32_t seq; // Lock to which the frame belongs.
+    uint32_t id;  // Image id.
+} camera_frame_obj_t;
+
+static bool cam_locked = false;
+static uint32_t cam_lock_seq = 0;
+static const uint8_t *cam_locked_ptr = NULL;
+
+static void camera_unlock_frame(void) {
+    if (cam_locked) {
+        cam_locked = false;
+        cam_locked_ptr = NULL;
+        spi_unlock_image();
+    }
+}
+
+static mp_int_t camera_frame_get_buffer(mp_obj_t self_in, mp_buffer_info_t *bufinfo, mp_uint_t flags) {
+    camera_frame_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    // mp_get_buffer() doesn't pass MP_BUFFER_RAISE_IF_UNSUPPORTED: raise here, with a clear message.
+    if (!cam_locked || self->seq != cam_lock_seq) {
+        mp_raise_ValueError(MP_ERROR_TEXT("camera image released (camera_unlock)"));
+    }
+    if (flags & MP_BUFFER_WRITE) {
+        return 1; // Read only (e.g. memoryview() checks if it can write: no error).
+    }
+    bufinfo->buf = (void *)cam_locked_ptr;
+    bufinfo->len = SPI_IMG_SIZE;
+    bufinfo->typecode = 'B';
+    return 0;
+}
+
+static void camera_frame_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
+    camera_frame_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (dest[0] == MP_OBJ_NULL && attr == MP_QSTR_id) {
+        dest[0] = mp_obj_new_int_from_uint(self->id);
+    } else {
+        dest[1] = MP_OBJ_SENTINEL; // Continue in locals_dict (__enter__, __exit__).
+    }
+}
+
+static mp_obj_t camera_frame_enter(mp_obj_t self_in) {
+    return self_in;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(camera_frame_enter_obj, camera_frame_enter);
+
+static mp_obj_t camera_frame_exit(size_t n_args, const mp_obj_t *args) {
+    camera_frame_obj_t *self = MP_OBJ_TO_PTR(args[0]);
+    if (cam_locked && self->seq == cam_lock_seq) {
+        camera_unlock_frame();
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(camera_frame_exit_obj, 1, 4, camera_frame_exit);
+
+static const mp_rom_map_elem_t camera_frame_locals_dict_table[] = {
+    { MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&camera_frame_enter_obj) },
+    { MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&camera_frame_exit_obj) },
+};
+static MP_DEFINE_CONST_DICT(camera_frame_locals_dict, camera_frame_locals_dict_table);
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    camera_frame_type,
+    MP_QSTR_CameraFrame,
+    MP_TYPE_FLAG_NONE,
+    attr, camera_frame_attr,
+    buffer, camera_frame_get_buffer,
+    locals_dict, &camera_frame_locals_dict
+    );
+
+/// \function camera_lock(timeout_ms=1000)
+/// Direct access to a new camera image, without copying it (selector 15 only): the image stays in the ESP32 buffer that received it through SPI, so no memory is needed for it. The returned frame can be passed to the image processing functions with the format `(160, 120, 2)` (160x120 RGB565, the format set with `camera_set_format()` doesn't apply), to `memoryview()` to read the bytes, or to a socket to send it.
+/// The image is locked until `camera_unlock()` or the end of the `with` block: meanwhile the images received are handled as set by `camera_set_mode()`, so release it as soon as possible. After the release the frame can't be used anymore.
+/// Waits for an image newer than the last one returned (also by `camera_get_image()`), at most `timeout_ms` milliseconds (-1 waits forever, Ctrl-C stops the wait).
+/// \param timeout_ms maximum waiting time in milliseconds, default 1000.
+/// \return the frame (attribute `id`: image id). Raise `OSError` on timeout, with another selector position, or if an image is already locked.
+/// \example Find the biggest red object in the whole 160x120 color image, without a 38400 bytes buffer (selector 15)
+///     import epuck2
+///     FMT = (160, 120, 2)
+///     with epuck2.camera_lock() as img:
+///         blobs = epuck2.image_find_blobs_color(img, FMT, 340, 20, sat_min=40)
+///     if blobs:
+///         print("red object at", blobs[0][1], blobs[0][2])
+/// \endexample
+static mp_obj_t epuck2_camera_lock_frame(size_t n_args, const mp_obj_t *args) {
+    take_control();
+    mp_int_t timeout_ms = n_args > 0 ? mp_obj_get_int(args[0]) : 1000;
+    if (camera_source() != CAM_SRC_SPI) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("camera_lock needs the selector in position 15"));
+    }
+    if (cam_locked) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("camera image already locked: call camera_unlock() first"));
+    }
+    mp_uint_t start = mp_hal_ticks_ms();
+    for (;;) {
+        bool available;
+        MP_THREAD_GIL_EXIT();
+        available = spi_wait_image(cam_last_id, pdMS_TO_TICKS(10));
+        MP_THREAD_GIL_ENTER();
+        if (available) {
+            uint32_t id = 0;
+            const uint8_t *p = spi_lock_image(&id);
+            if (p != NULL) {
+                cam_locked = true;
+                cam_lock_seq++;
+                cam_locked_ptr = p;
+                cam_last_id = id;
+                camera_frame_obj_t *frame = mp_obj_malloc(camera_frame_obj_t, &camera_frame_type);
+                frame->seq = cam_lock_seq;
+                frame->id = id;
+                return MP_OBJ_FROM_PTR(frame);
+            }
+        }
+        mp_handle_pending(true); // Allow Ctrl-C.
+        if (timeout_ms >= 0 && (mp_hal_ticks_ms() - start) >= (mp_uint_t)timeout_ms) {
+            mp_raise_OSError(MP_ETIMEDOUT);
+        }
+    }
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_camera_lock_frame_obj, 0, 1, epuck2_camera_lock_frame);
+
+/// \function camera_unlock()
+/// Release the image locked by `camera_lock()` (nothing happens if no image is locked). Not needed with the `with` block.
+static mp_obj_t epuck2_camera_unlock_frame(void) {
+    camera_unlock_frame();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_camera_unlock_frame_obj, epuck2_camera_unlock_frame);
+
+/// \function camera_set_mode(mode)
+/// Choose what happens to the images received while an image is locked by `camera_lock()` (selector 15). `camera_get_image()` doesn't lock the image, so it isn't affected.
+/// | Mode | While locked | At the release |
+/// | `CAM_MODE_FPS` (default) | the first image completed is kept, the next ones are discarded | the kept image is available at once, but it is as old as the lock |
+/// | `CAM_MODE_FRESH` | the most recent image is always received | the next `camera_lock()` may wait for the end of the image being received (at most one image, about 76 ms), the image is at most one image old |
+/// `CAM_MODE_FPS` gives more images per second (e.g. streaming), `CAM_MODE_FRESH` a more recent image after a long processing (e.g. a control loop). The mode is set back to `CAM_MODE_FPS` at each soft reset.
+/// \param mode `CAM_MODE_FPS` or `CAM_MODE_FRESH`.
+/// \example Always process the most recent image
+///     import epuck2
+///     epuck2.camera_set_mode(epuck2.CAM_MODE_FRESH)
+/// \endexample
+static mp_obj_t epuck2_camera_set_mode(mp_obj_t mode_in) {
+    mp_int_t mode = mp_obj_get_int(mode_in);
+    if (mode != 0 && mode != 1) {
+        mp_raise_ValueError(MP_ERROR_TEXT("mode must be CAM_MODE_FPS or CAM_MODE_FRESH"));
+    }
+    spi_set_fresh_mode(mode == 1);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_camera_set_mode_obj, epuck2_camera_set_mode);
+
+/// \function camera_get_mode()
+/// Get the mode set with `camera_set_mode()`.
+/// \return `CAM_MODE_FPS` or `CAM_MODE_FRESH`.
+static mp_obj_t epuck2_camera_get_mode(void) {
+    return MP_OBJ_NEW_SMALL_INT(spi_get_fresh_mode() ? 1 : 0);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_camera_get_mode_obj, epuck2_camera_get_mode);
+
+/// \constant CAM_MODE_FPS
+/// Mode of `camera_set_mode()`: more images per second (default).
+
+/// \constant CAM_MODE_FRESH
+/// Mode of `camera_set_mode()`: the most recent image after a long lock.
+
+// Called by the firmware at each soft reset (the Python threads were stopped without running their cleanup): image
+// released, default camera mode, no background server.
+void epuck2_reset(void) {
+    cam_locked = false;
+    cam_locked_ptr = NULL;
+    spi_unlock_image();
+    spi_set_fresh_mode(false);
+    rgb_set_led2_status(false, 0, 0, 0);
+    control_taken = false;
+    comm_running = 0;
+    memset(comm_threads, 0, sizeof(comm_threads));
+}
+
+/// \function passthrough(enable)
+/// Enter or exit the passthrough mode (see the section description).
+/// \param enable `True` to enter the passthrough mode, `False` to exit.
+/// \return `True` on success, `False` if the mode could not be changed within about 1.5 s.
+/// \example Ask the main microcontroller for the firmware version (asercom command "V")
+///     import epuck2
+///     buf = bytearray(64)
+///     if epuck2.passthrough(True):
+///         epuck2.passthrough_write(b"V\r")
+///         n = epuck2.passthrough_read(buf, 500)
+///         print(bytes(buf[:n]))
+///         epuck2.passthrough(False)
+/// \endexample
+static mp_obj_t epuck2_passthrough(mp_obj_t enable_in) {
+    take_control();
+    bool enable = mp_obj_is_true(enable_in);
+    int8_t ret;
+    MP_THREAD_GIL_EXIT();
+    ret = uart_set_passthrough(enable, 1500);
+    MP_THREAD_GIL_ENTER();
+    return mp_obj_new_bool(ret == 0);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_passthrough_obj, epuck2_passthrough);
+
+/// \function passthrough_write(data)
+/// Send raw bytes to the main microcontroller (passthrough mode only).
+/// \param data bytes, bytearray or memoryview.
+/// \return the number of bytes sent.
+static mp_obj_t epuck2_passthrough_write(mp_obj_t data_in) {
+    take_control();
+    mp_buffer_info_t bufinfo;
+    int32_t n;
+    mp_get_buffer_raise(data_in, &bufinfo, MP_BUFFER_READ);
+    MP_THREAD_GIL_EXIT();
+    n = uart_passthrough_write((const uint8_t *)bufinfo.buf, bufinfo.len);
+    MP_THREAD_GIL_ENTER();
+    if (n < 0) {
+        mp_raise_OSError(MP_EPERM);
+    }
+    return mp_obj_new_int(n);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_passthrough_write_obj, epuck2_passthrough_write);
+
+/// \function passthrough_read(buffer, timeout_ms=100)
+/// Read raw bytes from the main microcontroller (passthrough mode only): wait at most `timeout_ms` milliseconds for the first byte, then return what arrives without pauses, at most `len(buffer)` bytes.
+/// \param buffer bytearray or memoryview where the bytes are written.
+/// \param timeout_ms maximum waiting time for the first byte, default 100.
+/// \return the number of bytes read, 0 on timeout.
+static mp_obj_t epuck2_passthrough_read(size_t n_args, const mp_obj_t *args) {
+    take_control();
+    mp_buffer_info_t bufinfo;
+    int32_t n;
+    mp_get_buffer_raise(args[0], &bufinfo, MP_BUFFER_WRITE);
+    mp_int_t timeout_ms = (n_args > 1) ? mp_obj_get_int(args[1]) : 100;
+    if (timeout_ms < 0) {
+        timeout_ms = 0;
+    }
+    MP_THREAD_GIL_EXIT();
+    n = uart_passthrough_read((uint8_t *)bufinfo.buf, bufinfo.len, timeout_ms);
+    MP_THREAD_GIL_ENTER();
+    if (n < 0) {
+        mp_raise_OSError(MP_EPERM);
+    }
+    return mp_obj_new_int(n);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_passthrough_read_obj, 1, 2, epuck2_passthrough_read);
+
+/// \function uart_stats()
+/// Diagnostic: statistics of the periodic exchange between the ESP32 and the main microcontroller (UART, advanced sercom protocol). The function never waits.
+/// \return tuple `(ok, fail, last_len, last_flush, state)`: number of successful and failed exchanges, bytes received in the last exchange (103 expected), extra bytes received after them (0 expected), current state of the exchange (0 sync, 1 send, 2 receive, 3 passthrough, 4 send special, 5 receive special).
+/// \example Check that the main microcontroller answers
+///     import epuck2, time
+///     for i in range(5):
+///         print(epuck2.uart_stats())
+///         time.sleep(1)
+/// \endexample
+static mp_obj_t epuck2_uart_stats(void) {
+    uint32_t ok, fail;
+    int32_t last_len, last_flush;
+    uint8_t st;
+    uart_get_stats(&ok, &fail, &last_len, &last_flush, &st);
+    mp_obj_t t[5] = { mp_obj_new_int_from_uint(ok), mp_obj_new_int_from_uint(fail), mp_obj_new_int(last_len),
+                      mp_obj_new_int(last_flush), mp_obj_new_int(st) };
+    return mp_obj_new_tuple(5, t);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(epuck2_uart_stats_obj, epuck2_uart_stats);
+
+/// \function ble_tx_power([dbm])
+/// Set or read the BLE transmit power of the robot (advertising, scan and connections). A low power reduces the range of the robot: with the RSSI measured by the receivers (signal strength) it keeps the communication among near robots local, e.g. in swarm programs (see `mp_examples/ble_sync_leds.py`). BLE must be active (`bluetooth.BLE().active(True)`); each activation starts again with the default power, +3 dBm.
+///
+/// The ESP32 supports -12 to +9 dBm in steps of 3 dB: `dbm` is rounded to the nearest level. Even at -12 dBm the signal is received at several meters: the RSSI threshold of the receivers chooses the actual range.
+/// \param dbm transmit power in dBm, -12..9 (optional: without it the power is only read).
+/// \return the transmit power in dBm.
+/// \example Lowest power for the advertising of a swarm program
+///     import bluetooth, epuck2
+///     ble = bluetooth.BLE()
+///     ble.active(True)
+///     print(epuck2.ble_tx_power(-12), "dBm")
+/// \endexample
+static mp_obj_t epuck2_ble_tx_power(size_t n_args, const mp_obj_t *args) {
+    if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("BLE not active: call bluetooth.BLE().active(True) first"));
+    }
+    if (n_args > 0) {
+        mp_int_t dbm = mp_obj_get_int(args[0]);
+        if (dbm < -12) {
+            dbm = -12;
+        } else if (dbm > 9) {
+            dbm = 9;
+        }
+        esp_power_level_t level = (esp_power_level_t)((dbm + 12 + 1) / 3);  // Nearest level (3 dB steps from -12 dBm).
+        if (esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, level) != ESP_OK
+            || esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_SCAN, level) != ESP_OK
+            || esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, level) != ESP_OK) {
+            mp_raise_OSError(MP_EIO);
+        }
+        // Connections already open (the call fails for the handles without a connection).
+        for (int h = ESP_BLE_PWR_TYPE_CONN_HDL0; h <= ESP_BLE_PWR_TYPE_CONN_HDL8; h++) {
+            esp_ble_tx_power_set((esp_ble_power_type_t)h, level);
+        }
+    }
+    int level = esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_ADV);
+    if (level < 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return mp_obj_new_int(level * 3 - 12);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_ble_tx_power_obj, 0, 1, epuck2_ble_tx_power);
+
+// Radio communication chosen by epuck2_comm at the first boot after a hardware reset (0 = not chosen yet). The value
+// is kept across the MicroPython soft resets, so that they don't change the radio communication.
+static mp_int_t radio_mode = 0;
+static mp_obj_t epuck2_radio_mode(size_t n_args, const mp_obj_t *args) {
+    if (n_args > 0) {
+        radio_mode = mp_obj_get_int(args[0]);
+    }
+    return mp_obj_new_int(radio_mode);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_radio_mode_obj, 0, 1, epuck2_radio_mode);
+
+// _bt_release([release]): the memory reserved for the Bluetooth controller (about 26 KB of internal RAM) is given to
+// the heap, where the WiFi driver and lwIP allocate their buffers (done when a WiFi camera client connects). Possible
+// only while the controller is stopped; the memory can't be taken back, so afterwards BLE can't be used until a
+// hardware reset (the flag survives the soft resets).
+// Return True if the memory was released.
+static bool bt_released = false;
+static mp_obj_t epuck2_bt_release(size_t n_args, const mp_obj_t *args) {
+    if (n_args > 0 && mp_obj_is_true(args[0]) && !bt_released
+        && esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE
+        && esp_bt_controller_mem_release(ESP_BT_MODE_BTDM) == ESP_OK) {
+        bt_released = true;
+    }
+    return mp_obj_new_bool(bt_released);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_bt_release_obj, 0, 1, epuck2_bt_release);
+
+// _control([taken]): True if a user program took the control of the robot (see take_control()). epuck2_comm calls
+// _control(False) when it starts its servers.
+static mp_obj_t epuck2_control(size_t n_args, const mp_obj_t *args) {
+    if (n_args > 0) {
+        control_taken = mp_obj_is_true(args[0]);
+    }
+    return mp_obj_new_bool(control_taken);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_control_obj, 0, 1, epuck2_control);
+
+static uint8_t clamp100(mp_int_t v) {
+    return v < 0 ? 0 : v > 100 ? 100 : (uint8_t)v;
+}
+
+// _led2([r, g, b]): LED2 used as status LED by epuck2_comm (WiFi state), values 0..100; without arguments LED2 shows
+// again the value set by the programs.
+static mp_obj_t epuck2_led2(size_t n_args, const mp_obj_t *args) {
+    if (n_args == 3) {
+        rgb_set_led2_status(true, clamp100(mp_obj_get_int(args[0])), clamp100(mp_obj_get_int(args[1])),
+            clamp100(mp_obj_get_int(args[2])));
+    } else {
+        rgb_set_led2_status(false, 0, 0, 0);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(epuck2_led2_obj, 0, 3, epuck2_led2);
+
+// _comm_thread(register): the calling thread is a thread of the epuck2_comm servers (True) or no longer (False).
+static mp_obj_t epuck2_comm_thread(mp_obj_t reg_in) {
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    bool reg = mp_obj_is_true(reg_in);
+    for (int i = 0; i < COMM_THREADS_MAX; i++) {
+        if (comm_threads[i] == (reg ? NULL : self)) {
+            comm_threads[i] = reg ? self : NULL;
+            return mp_const_true;
+        }
+    }
+    return mp_const_false;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_comm_thread_obj, epuck2_comm_thread);
+
+// _comm_running(delta): epuck2_comm counts its running servers (+1 when one starts, -1 when it stops).
+static mp_obj_t epuck2_comm_running(mp_obj_t delta) {
+    comm_running += mp_obj_get_int(delta);
+    return mp_obj_new_int(comm_running);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_comm_running_obj, epuck2_comm_running);
+
+// _selector_boot(timeout_ms): selector position read at boot without taking the control, None if the main
+// microcontroller doesn't answer within timeout_ms (it runs the advanced sercom protocol only in some positions).
+static mp_obj_t epuck2_selector_boot(mp_obj_t timeout_in) {
+    mp_int_t timeout_ms = mp_obj_get_int(timeout_in);
+    mp_uint_t t0 = mp_hal_ticks_ms();
+    uint32_t ok = 0, fail = 0;
+    int32_t last_len = 0, last_flush = 0;
+    uint8_t state = 0;
+    for (;;) {
+        uart_get_stats(&ok, &fail, &last_len, &last_flush, &state);
+        if (ok > 0) {
+            break;
+        }
+        if ((mp_int_t)(mp_hal_ticks_ms() - t0) >= timeout_ms) {
+            return mp_const_none;
+        }
+        MP_THREAD_GIL_EXIT();
+        vTaskDelay(pdMS_TO_TICKS(20));
+        MP_THREAD_GIL_ENTER();
+    }
+    uint8_t selector = 0;
+    uart_get_selector(&selector);
+    return mp_obj_new_int(selector);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(epuck2_selector_boot_obj, epuck2_selector_boot);
 
 /// \constant CAM_IMAGE_SIZE
 /// Size in bytes of the biggest camera image (160x120 RGB565, 38400 bytes): a buffer of this size can hold the images of every format.
@@ -1241,10 +1874,34 @@ mp_rom_map_elem_t epuck2_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_camera_get_stats), MP_ROM_PTR(&epuck2_camera_get_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_camera_reset_stats), MP_ROM_PTR(&epuck2_camera_reset_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_CAM_IMAGE_SIZE), MP_ROM_INT(SPI_IMG_SIZE) },
+    { MP_ROM_QSTR(MP_QSTR_camera_lock), MP_ROM_PTR(&epuck2_camera_lock_frame_obj) },
+    { MP_ROM_QSTR(MP_QSTR_camera_unlock), MP_ROM_PTR(&epuck2_camera_unlock_frame_obj) },
+    { MP_ROM_QSTR(MP_QSTR_camera_set_mode), MP_ROM_PTR(&epuck2_camera_set_mode_obj) },
+    { MP_ROM_QSTR(MP_QSTR_camera_get_mode), MP_ROM_PTR(&epuck2_camera_get_mode_obj) },
+    { MP_ROM_QSTR(MP_QSTR_CAM_MODE_FPS), MP_ROM_INT(0) },
+    { MP_ROM_QSTR(MP_QSTR_CAM_MODE_FRESH), MP_ROM_INT(1) },
+    { MP_ROM_QSTR(MP_QSTR_get_robot_id), MP_ROM_PTR(&epuck2_get_robot_id_obj) },
+    { MP_ROM_QSTR(MP_QSTR_get_sensors_raw), MP_ROM_PTR(&epuck2_get_sensors_raw_obj) },
+    { MP_ROM_QSTR(MP_QSTR_set_actuators_raw), MP_ROM_PTR(&epuck2_set_actuators_raw_obj) },
+    { MP_ROM_QSTR(MP_QSTR_passthrough), MP_ROM_PTR(&epuck2_passthrough_obj) },
+    { MP_ROM_QSTR(MP_QSTR_passthrough_write), MP_ROM_PTR(&epuck2_passthrough_write_obj) },
+    { MP_ROM_QSTR(MP_QSTR_passthrough_read), MP_ROM_PTR(&epuck2_passthrough_read_obj) },
+    { MP_ROM_QSTR(MP_QSTR_uart_stats), MP_ROM_PTR(&epuck2_uart_stats_obj) },
+    { MP_ROM_QSTR(MP_QSTR_ble_tx_power), MP_ROM_PTR(&epuck2_ble_tx_power_obj) },
+    { MP_ROM_QSTR(MP_QSTR__radio_mode), MP_ROM_PTR(&epuck2_radio_mode_obj) },
+    { MP_ROM_QSTR(MP_QSTR__bt_release), MP_ROM_PTR(&epuck2_bt_release_obj) },
+    { MP_ROM_QSTR(MP_QSTR__control), MP_ROM_PTR(&epuck2_control_obj) },
+    { MP_ROM_QSTR(MP_QSTR__comm_running), MP_ROM_PTR(&epuck2_comm_running_obj) },
+    { MP_ROM_QSTR(MP_QSTR__comm_thread), MP_ROM_PTR(&epuck2_comm_thread_obj) },
+    { MP_ROM_QSTR(MP_QSTR__led2), MP_ROM_PTR(&epuck2_led2_obj) },
+    { MP_ROM_QSTR(MP_QSTR__selector_boot), MP_ROM_PTR(&epuck2_selector_boot_obj) },
+    { MP_ROM_QSTR(MP_QSTR__camera_lock), MP_ROM_PTR(&epuck2_camera_lock_obj) },
+    { MP_ROM_QSTR(MP_QSTR__camera_unlock), MP_ROM_PTR(&epuck2_camera_unlock_obj) },
     { MP_ROM_QSTR(MP_QSTR_image_get_color), MP_ROM_PTR(&epuck2_image_get_color_obj) },
     { MP_ROM_QSTR(MP_QSTR_image_find_blobs_color), MP_ROM_PTR(&epuck2_image_find_blobs_color_obj) },
     { MP_ROM_QSTR(MP_QSTR_image_find_blobs_grey), MP_ROM_PTR(&epuck2_image_find_blobs_grey_obj) },
     { MP_ROM_QSTR(MP_QSTR_image_diff), MP_ROM_PTR(&epuck2_image_diff_obj) },
+    { MP_ROM_QSTR(MP_QSTR_image_to_grey), MP_ROM_PTR(&epuck2_image_to_grey_obj) },
 };
 
 static MP_DEFINE_CONST_DICT(epuck2_module_globals, epuck2_module_globals_table);

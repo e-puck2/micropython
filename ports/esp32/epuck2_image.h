@@ -48,6 +48,7 @@ typedef struct {
     const uint8_t *img;
     const uint8_t *prev; // IMG_SEL_DIFF only.
     img_fmt_t fmt;
+    img_fmt_t prev_fmt; // IMG_SEL_DIFF only: same width and height as fmt, any bytes per pixel.
     uint16_t hue_min, hue_max; // 0..359, hue_min > hue_max means the range wraps around 0 (e.g. 340..20 for red).
     uint8_t sat_min, sat_max;  // 0..100.
     uint8_t val_min, val_max;  // 0..100.
@@ -57,6 +58,9 @@ typedef struct {
 
 // Luminance (0..255) of the pixel (x, y).
 uint8_t img_luminance(const uint8_t *img, const img_fmt_t *fmt, uint32_t x, uint32_t y);
+
+// Write the luminance of each pixel of "img" in "dst" (width * height bytes).
+void img_to_grey(const uint8_t *img, const img_fmt_t *fmt, uint8_t *dst);
 
 // Convert an RGB color (0..255) to HSV: hue 0..359, saturation and value 0..100.
 void img_rgb_to_hsv(uint32_t r, uint32_t g, uint32_t b, uint16_t *h, uint8_t *s, uint8_t *v);

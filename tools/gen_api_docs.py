@@ -832,6 +832,8 @@ def build_api(
                 )
             )
 
+    # Names starting with "_" are internal (e.g. used by the frozen modules) and not documented.
+    module_functions = [e for e in module_functions if not e.name.startswith("_")]
     intro, sections = build_sections(module_doc, module_functions)
     return {
         "module": module_name,

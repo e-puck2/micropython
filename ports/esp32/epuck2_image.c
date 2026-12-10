@@ -49,6 +49,14 @@ uint8_t img_luminance(const uint8_t *img, const img_fmt_t *fmt, uint32_t x, uint
     return (r * 77 + g * 150 + b * 29) >> 8; // ITU-R BT.601.
 }
 
+void img_to_grey(const uint8_t *img, const img_fmt_t *fmt, uint8_t *dst) {
+    for (uint32_t y = 0; y < fmt->height; y++) {
+        for (uint32_t x = 0; x < fmt->width; x++) {
+            *dst++ = img_luminance(img, fmt, x, y);
+        }
+    }
+}
+
 void img_rgb_to_hsv(uint32_t r, uint32_t g, uint32_t b, uint16_t *h, uint8_t *s, uint8_t *v) {
     uint32_t max = r > g ? (r > b ? r : b) : (g > b ? g : b);
     uint32_t min = r < g ? (r < b ? r : b) : (g < b ? g : b);
@@ -107,7 +115,7 @@ static bool img_selected(const img_sel_t *sel, uint32_t x, uint32_t y) {
             return l >= sel->grey_min && l <= sel->grey_max;
         }
         default: {
-            int32_t d = (int32_t)img_luminance(sel->img, &sel->fmt, x, y) - img_luminance(sel->prev, &sel->fmt, x, y);
+            int32_t d = (int32_t)img_luminance(sel->img, &sel->fmt, x, y) - img_luminance(sel->prev, &sel->prev_fmt, x, y);
             if (d < 0) {
                 d = -d;
             }
